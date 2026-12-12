@@ -297,12 +297,12 @@ fn messages(ui: &mut Ui, app: &mut App) -> bool {
         }
     });
     let max = LEVELS[app.view.log_level.min(3)].1;
-    let lines: Vec<(log::Level, String)> = crate::logging::with_lines(|lines| {
+    let lines: Vec<(log::Level, std::sync::Arc<str>)> = crate::logging::with_lines(|lines| {
         lines.iter().filter(|l| l.level <= max).map(|l| (l.level, l.text.clone())).collect()
     })
     .unwrap_or_default();
     if copy {
-        ui.ctx().copy_text(lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join("\n"));
+        ui.ctx().copy_text(lines.iter().map(|l| l.1.as_ref()).collect::<Vec<_>>().join("\n"));
     }
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
     ScrollArea::both().stick_to_bottom(true).auto_shrink(false).max_height(400.0).show_rows(
@@ -316,7 +316,7 @@ fn messages(ui: &mut Ui, app: &mut App) -> bool {
                     log::Level::Warn => Color32::from_rgb(220, 170, 60),
                     _ => ui.visuals().text_color(),
                 };
-                ui.label(RichText::new(text).monospace().color(color));
+                ui.label(RichText::new(text.as_ref()).monospace().color(color));
             }
         },
     );

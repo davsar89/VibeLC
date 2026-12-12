@@ -74,13 +74,15 @@ pub fn show(ui: &mut Ui, app: &mut App) {
 }
 
 fn button(ui: &mut Ui, app: &mut App, glyph: char, size: f32, on: bool, tip: &str, action: Action) {
-    let tip = match action::hint(action) {
-        Some(key) => format!("{tip} ({key})"),
-        None => tip.to_string(),
-    };
     let side = size + 12.0;
     let b = Button::new(icon_text(glyph, size)).selected(on).frame_when_inactive(on).min_size(vec2(side, side));
-    if ui.add(b).on_hover_text(tip).clicked() {
+    let response = ui.add(b).on_hover_ui(|ui| {
+        match action::hint(action) {
+            Some(key) => ui.label(format!("{tip} ({key})")),
+            None => ui.label(tip),
+        };
+    });
+    if response.clicked() {
         app.actions.push(action);
     }
 }

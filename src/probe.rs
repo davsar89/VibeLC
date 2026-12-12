@@ -21,8 +21,17 @@ impl Prober {
         let spawned = std::thread::Builder::new().name("probe".into()).spawn(move || {
             // The core starts with the first request: most runs open one file and never need it.
             let Ok(first) = rx.recv() else { return };
-            // No outputs, tracks or built-in scripts: mpv opens the file, reads its headers and waits.
-            let mut options = vec![("vo", "null"), ("ao", "null"), ("track-auto-selection", "no"), ("sub-auto", "no")];
+            // No outputs, tracks, scripts or large read-ahead: mpv reads headers and waits.
+            let mut options = vec![
+                ("vo", "null"),
+                ("ao", "null"),
+                ("track-auto-selection", "no"),
+                ("sub-auto", "no"),
+                ("ytdl", "no"),
+                ("audio-display", "no"),
+                ("demuxer-readahead-secs", "0"),
+                ("demuxer-max-bytes", "2MiB"),
+            ];
             options.extend(crate::player::UNUSED_SCRIPTS.map(|s| (s, "no")));
             let mpv = match Mpv::new(api, &options) {
                 Ok(mpv) => mpv,

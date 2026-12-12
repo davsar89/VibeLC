@@ -132,18 +132,17 @@ impl Gpu {
         }
     }
 
-    /// Draws egui's output over the frame. Call after [`Gpu::back_buffer`].
-    pub fn paint(
-        &mut self,
-        size: [u32; 2],
-        pixels_per_point: f32,
-        primitives: &[ClippedPrimitive],
-        delta: &TexturesDelta,
-    ) {
-        let Some((_, view)) = &self.target else { return };
-        if let Err(e) = self.painter.paint(&self.device, &self.context, view, size, pixels_per_point, primitives, delta)
-        {
-            log::warn!("interface drawing failed: {e}");
+    /// Uploads changed UI geometry and textures; only needed when egui re-ran.
+    pub fn upload(&mut self, primitives: &[ClippedPrimitive], delta: &TexturesDelta) {
+        if let Err(e) = self.painter.upload(&self.device, &self.context, primitives, delta) {
+            log::warn!("interface upload failed: {e}");
+        }
+    }
+
+    /// Draws the uploaded UI over the frame. Call after [`Gpu::back_buffer`].
+    pub fn paint(&mut self, size: [u32; 2], pixels_per_point: f32) {
+        if let Some((_, view)) = &self.target {
+            self.painter.draw(&self.context, view, size, pixels_per_point);
         }
     }
 
@@ -180,16 +179,26 @@ struct Texture {
     sampler: ID3D11SamplerState,
 }
 
+struct Draw {
+    clip: egui::Rect,
+    texture: TextureId,
+    first_index: u32,
+    first_vertex: i32,
+    count: u32,
+}
+
 struct Painter {
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
     layout: ID3D11InputLayout,
     screen: ID3D11Buffer,
+    screen_points: [f32; 2],
     blend: ID3D11BlendState,
     raster: ID3D11RasterizerState,
     /// Dynamic buffers and their capacity in elements; they only grow.
     vertices: Option<(ID3D11Buffer, usize)>,
     indices: Option<(ID3D11Buffer, usize)>,
+    draws: Vec<Draw>,
     textures: HashMap<TextureId, Texture>,
     samplers: HashMap<TextureOptions, ID3D11SamplerState>,
 }
@@ -283,23 +292,21 @@ impl Painter {
             pixel_shader: pixel_shader.unwrap(),
             layout: layout.unwrap(),
             screen: screen.unwrap(),
+            screen_points: [0.0; 2],
             blend: blend.unwrap(),
             raster: raster.unwrap(),
             vertices: None,
             indices: None,
+            draws: Vec::new(),
             textures: HashMap::new(),
             samplers: HashMap::new(),
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint(
+    fn upload(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        view: &ID3D11RenderTargetView,
-        [width, height]: [u32; 2],
-        pixels_per_point: f32,
         primitives: &[ClippedPrimitive],
         delta: &TexturesDelta,
     ) -> Result<()> {
@@ -308,37 +315,56 @@ impl Painter {
                 self.set_texture(device, context, *id, d)?;
             }
         }
-        let meshes: Vec<_> = primitives
-            .iter()
-            .filter_map(|p| match &p.primitive {
-                Primitive::Mesh(m) if !m.indices.is_empty() => Some((p.clip_rect, m)),
-                _ => None, // VibeLC draws no paint callbacks
-            })
-            .collect();
-        let vertex_count = meshes.iter().map(|(_, m)| m.vertices.len()).sum();
-        let index_count = meshes.iter().map(|(_, m)| m.indices.len()).sum();
+        self.draws.clear();
+        let (mut vertex_count, mut index_count) = (0usize, 0usize);
+        for p in primitives {
+            if let Primitive::Mesh(m) = &p.primitive
+                && !m.indices.is_empty()
+            {
+                vertex_count += m.vertices.len();
+                index_count += m.indices.len();
+            }
+        }
         if index_count > 0 {
             let vb = grow(device, &mut self.vertices, vertex_count, size_of::<Vertex>(), D3D11_BIND_VERTEX_BUFFER)?;
             let ib = grow(device, &mut self.indices, index_count, 4, D3D11_BIND_INDEX_BUFFER)?;
-            // SAFETY: both buffers hold at least the counted elements; each map is written in
-            // full range bounds and unmapped before drawing.
+            // SAFETY: both buffers hold at least the counted elements; each map is written within
+            // bounds and unmapped before drawing.
             unsafe {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 context.Map(&vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-                let mut out = mapped.pData as *mut Vertex;
-                for (_, m) in &meshes {
-                    std::ptr::copy_nonoverlapping(m.vertices.as_ptr(), out, m.vertices.len());
-                    out = out.add(m.vertices.len());
+                let mut v_out = mapped.pData as *mut Vertex;
+                for p in primitives {
+                    if let Primitive::Mesh(m) = &p.primitive
+                        && !m.indices.is_empty()
+                    {
+                        std::ptr::copy_nonoverlapping(m.vertices.as_ptr(), v_out, m.vertices.len());
+                        v_out = v_out.add(m.vertices.len());
+                    }
                 }
                 context.Unmap(&vb, 0);
                 context.Map(&ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-                let mut out = mapped.pData as *mut u32;
-                for (_, m) in &meshes {
-                    std::ptr::copy_nonoverlapping(m.indices.as_ptr(), out, m.indices.len());
-                    out = out.add(m.indices.len());
+                let mut i_out = mapped.pData as *mut u32;
+                let (mut first_index, mut first_vertex) = (0u32, 0i32);
+                for p in primitives {
+                    if let Primitive::Mesh(m) = &p.primitive
+                        && !m.indices.is_empty()
+                    {
+                        let count = m.indices.len() as u32;
+                        std::ptr::copy_nonoverlapping(m.indices.as_ptr(), i_out, m.indices.len());
+                        i_out = i_out.add(m.indices.len());
+                        self.draws.push(Draw {
+                            clip: p.clip_rect,
+                            texture: m.texture_id,
+                            first_index,
+                            first_vertex,
+                            count,
+                        });
+                        first_index += count;
+                        first_vertex += m.vertices.len() as i32;
+                    }
                 }
                 context.Unmap(&ib, 0);
-                self.draw(context, view, &vb, &ib, [width, height], pixels_per_point, &meshes);
             }
         }
         for id in &delta.free {
@@ -348,26 +374,29 @@ impl Painter {
     }
 
     /// Sets the whole pipeline every frame: mpv shares the immediate context and restores nothing.
-    ///
-    /// # Safety
-    /// The buffers hold the meshes' vertices and indices, in order.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw(
-        &self,
+    fn draw(
+        &mut self,
         context: &ID3D11DeviceContext,
         view: &ID3D11RenderTargetView,
-        vb: &ID3D11Buffer,
-        ib: &ID3D11Buffer,
         [width, height]: [u32; 2],
         pixels_per_point: f32,
-        meshes: &[(egui::Rect, &egui::Mesh)],
     ) {
-        let screen = [width as f32 / pixels_per_point, height as f32 / pixels_per_point, 0.0, 0.0];
+        if self.draws.is_empty() {
+            return;
+        }
+        let (Some((vb, _)), Some((ib, _))) = (&self.vertices, &self.indices) else {
+            return;
+        };
+        let points = [width as f32 / pixels_per_point, height as f32 / pixels_per_point];
         let viewport =
             D3D11_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, ..Default::default() };
-        // SAFETY: COM calls with valid objects and data that outlives each call.
+        // SAFETY: COM calls with valid objects; `self.draws` ranges lie within the uploaded buffers.
         unsafe {
-            context.UpdateSubresource(&self.screen, 0, None, screen.as_ptr().cast(), 0, 0);
+            if points != self.screen_points {
+                self.screen_points = points;
+                let screen = [points[0], points[1], 0.0, 0.0];
+                context.UpdateSubresource(&self.screen, 0, None, screen.as_ptr().cast(), 0, 0);
+            }
             context.OMSetRenderTargets(Some(&[Some(view.clone())]), None);
             context.OMSetBlendState(&self.blend, None, u32::MAX);
             context.OMSetDepthStencilState(None, 0);
@@ -382,29 +411,29 @@ impl Painter {
             context.VSSetConstantBuffers(0, Some(&[Some(self.screen.clone())]));
             context.PSSetShader(&self.pixel_shader, None);
         }
-        let (mut first_index, mut first_vertex) = (0u32, 0i32);
-        for (clip, mesh) in meshes {
-            let (count, vertices) = (mesh.indices.len() as u32, mesh.vertices.len() as i32);
+        let mut bound = None;
+        for d in &self.draws {
             let scissor = RECT {
-                left: (clip.min.x * pixels_per_point).round().clamp(0.0, width as f32) as i32,
-                top: (clip.min.y * pixels_per_point).round().clamp(0.0, height as f32) as i32,
-                right: (clip.max.x * pixels_per_point).round().clamp(0.0, width as f32) as i32,
-                bottom: (clip.max.y * pixels_per_point).round().clamp(0.0, height as f32) as i32,
+                left: (d.clip.min.x * pixels_per_point).round().clamp(0.0, width as f32) as i32,
+                top: (d.clip.min.y * pixels_per_point).round().clamp(0.0, height as f32) as i32,
+                right: (d.clip.max.x * pixels_per_point).round().clamp(0.0, width as f32) as i32,
+                bottom: (d.clip.max.y * pixels_per_point).round().clamp(0.0, height as f32) as i32,
             };
-            if let Some(t) = self.textures.get(&mesh.texture_id)
+            if let Some(t) = self.textures.get(&d.texture)
                 && scissor.right > scissor.left
                 && scissor.bottom > scissor.top
             {
-                // SAFETY: as above; the index range lies within the mapped data.
+                // SAFETY: as above; the index range lies within the uploaded buffers.
                 unsafe {
                     context.RSSetScissorRects(Some(&[scissor]));
-                    context.PSSetShaderResources(0, Some(&[Some(t.view.clone())]));
-                    context.PSSetSamplers(0, Some(&[Some(t.sampler.clone())]));
-                    context.DrawIndexed(count, first_index, first_vertex);
+                    if bound != Some(d.texture) {
+                        context.PSSetShaderResources(0, Some(&[Some(t.view.clone())]));
+                        context.PSSetSamplers(0, Some(&[Some(t.sampler.clone())]));
+                        bound = Some(d.texture);
+                    }
+                    context.DrawIndexed(d.count, d.first_index, d.first_vertex);
                 }
             }
-            first_index += count;
-            first_vertex += vertices;
         }
     }
 

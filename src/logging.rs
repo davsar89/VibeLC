@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use log::Level;
@@ -12,7 +12,7 @@ const KEEP_LINES: usize = 2000;
 
 pub struct Line {
     pub level: Level,
-    pub text: String,
+    pub text: Arc<str>,
 }
 
 struct Logger {
@@ -44,7 +44,7 @@ impl log::Log for Logger {
         if lines.len() == KEEP_LINES {
             lines.pop_front();
         }
-        lines.push_back(Line { level: r.level(), text });
+        lines.push_back(Line { level: r.level(), text: Arc::from(text) });
     }
 
     fn flush(&self) {}

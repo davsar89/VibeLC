@@ -115,8 +115,9 @@ impl View {
     }
 
     /// Whether something on screen shows the polled statistics.
-    pub fn shows_stats(&self, settings: &Settings) -> bool {
-        settings.show_status_bar || (self.dialogs.contains(&Dialog::MediaInfo) && self.info_tab == 2)
+    pub fn shows_stats(&self, settings: &Settings, fullscreen: bool) -> bool {
+        (settings.show_status_bar && !fullscreen && !self.minimal)
+            || (self.dialogs.contains(&Dialog::MediaInfo) && self.info_tab == 2)
     }
 
     pub fn next_deadline(&self, fullscreen: bool) -> Option<Instant> {
@@ -177,19 +178,48 @@ pub fn setup(ctx: &Context) {
         style.visuals.hyperlink_color = ACCENT;
         style.spacing.button_padding = vec2(6.0, 3.0);
     });
+}
+
+/// Loads a system CJK fallback font on first sight of CJK text in the UI, so runs without CJK
+/// text skip mmapping a ~20 MB font and rebuilding the font atlas at start-up.
+pub fn maybe_load_cjk(ctx: &Context, shapes: &[egui::epaint::ClippedShape], loaded: &mut bool) {
+    if *loaded || !shapes.iter().any(|s| has_cjk(&s.shape)) {
+        return;
+    }
+    *loaded = true;
     load_cjk_fallback(ctx.clone());
+}
+
+fn has_cjk(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Text(t) => t.galley.text().chars().any(|c| {
+            matches!(
+                c,
+                '\u{1100}'..='\u{11FF}'
+                    | '\u{2E80}'..='\u{9FFF}'
+                    | '\u{AC00}'..='\u{D7AF}'
+                    | '\u{F900}'..='\u{FAFF}'
+                    | '\u{FE30}'..='\u{FE4F}'
+                    | '\u{FF00}'..='\u{FFEF}'
+                    | '\u{20000}'..='\u{3FFFF}'
+            )
+        }),
+        egui::Shape::Vec(v) => v.iter().any(has_cjk),
+        _ => false,
+    }
 }
 
 /// Adds a system font for Chinese, Japanese and Korean text, if one is installed. It is large
 /// (about 20 MB), so it is mapped rather than read: only the glyphs drawn come into memory.
 fn load_cjk_fallback(ctx: Context) {
+    #[cfg(windows)]
+    const CANDIDATES: &[&str] =
+        &["C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\malgun.ttf"];
+    #[cfg(not(windows))]
     const CANDIDATES: &[&str] = &[
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\YuGothM.ttc",
-        "C:\\Windows\\Fonts\\malgun.ttf",
     ];
     let _ = std::thread::Builder::new().name("fonts".into()).spawn(move || {
         // SAFETY: system fonts are not modified while in use; if one were, glyphs would be wrong.

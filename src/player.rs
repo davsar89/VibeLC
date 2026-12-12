@@ -14,7 +14,6 @@ const OBSERVED: &[&str] = &[
     "media-title",
     "idle-active",
     "pause",
-    "time-pos",
     "duration",
     "volume",
     "mute",
@@ -209,6 +208,7 @@ pub fn track_label(t: &Node) -> String {
 /// Reply ids for commands whose failure the user should see.
 pub const REPLY_SNAPSHOT: u64 = 1;
 pub const REPLY_SUBTITLE: u64 = 2;
+pub const REPLY_FRAME_STEP: u64 = 3;
 
 pub struct Player {
     pub mpv: Mpv,

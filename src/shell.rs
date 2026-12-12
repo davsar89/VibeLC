@@ -18,7 +18,7 @@ use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
 use glutin_winit::{ApiPreference, DisplayBuilder, GlWindow};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, StartCause, WindowEvent};
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle};
@@ -55,6 +55,7 @@ struct Gfx {
     backend: Backend,
     egui: egui_winit::State,
     window: Window,
+    size: PhysicalSize<u32>,
 }
 
 enum Backend {
@@ -106,6 +107,8 @@ pub struct Shell {
     ui: Vec<egui::ClippedPrimitive>,
     ui_scale: f32,
     ui_stale: bool,
+    redraw_needed: bool,
+    cjk_loaded: bool,
     /// Logged once, for start-up measurements.
     first_frame: bool,
 }
@@ -158,6 +161,8 @@ impl Shell {
             ui: Vec::new(),
             ui_scale: 1.0,
             ui_stale: true,
+            redraw_needed: false,
+            cjk_loaded: false,
             first_frame: false,
         }
     }
@@ -213,6 +218,7 @@ impl Shell {
 
     /// The parts every backend shares: egui's window state and mpv's frame callback.
     fn finish(&self, window: Window, backend: Backend, mut render: RenderContext, max_texture_side: usize) -> Gfx {
+        let size = window.inner_size();
         let egui = egui_winit::State::new(
             self.egui.clone(),
             egui::ViewportId::ROOT,
@@ -227,7 +233,7 @@ impl Shell {
                 let _ = proxy.send_event(UserEvent::MpvFrame);
             }
         });
-        Gfx { render, backend, egui, window }
+        Gfx { render, backend, egui, window, size }
     }
 
     fn create_gl(&self, el: &ActiveEventLoop, preference: ApiPreference) -> Result<Gfx, Box<dyn Error>> {
@@ -304,31 +310,43 @@ impl Shell {
         };
     }
 
-    fn request_redraw(&mut self) {
-        self.ui_stale = true;
+    fn schedule_redraw(&mut self) {
+        #[cfg(windows)]
+        {
+            self.redraw_needed = true;
+        }
+        #[cfg(not(windows))]
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
     }
 
+    fn request_redraw(&mut self) {
+        self.ui_stale = true;
+        self.schedule_redraw();
+    }
+
     fn redraw(&mut self) {
         let Some(g) = &mut self.gfx else { return };
-        let size = g.window.inner_size();
+        let size = g.size;
         if size.width == 0 || size.height == 0 {
             return;
         }
         let mut textures = egui::TexturesDelta::default();
-        if std::mem::take(&mut self.ui_stale) {
+        let ui_rebuilt = std::mem::take(&mut self.ui_stale);
+        if ui_rebuilt {
             let input = g.egui.take_egui_input(&g.window);
             let app = &mut self.app;
             let output = self.egui.run_ui(input, |ui| crate::ui::frame(ui, app));
             g.egui.handle_platform_output(&g.window, output.platform_output);
             self.app.sync_margins();
+            crate::ui::maybe_load_cjk(&self.egui, &output.shapes, &mut self.cjk_loaded);
             self.ui = self.egui.tessellate(output.shapes, output.pixels_per_point);
             self.ui_scale = output.pixels_per_point;
             textures = output.textures_delta;
         }
         let video = self.app.player.state.has_video;
+        let has_ui = !self.ui.is_empty() || !textures.is_empty();
         match &mut g.backend {
             Backend::Gl { painter, gl, surface, context } => {
                 // SAFETY: the GL context is current (see `Gfx`).
@@ -336,9 +354,11 @@ impl Shell {
                     if video {
                         g.render.render(Target::Gl { fbo: 0, w: size.width as i32, h: size.height as i32 }, false);
                     }
-                    // mpv may leave its own buffers bound; egui uploads textures and draws to the window.
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                    gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                    if !video || has_ui {
+                        // mpv may leave its own buffers bound; egui uploads textures and draws to the window.
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                        gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                    }
                     if !video {
                         let [r, g, b, a] = BACKGROUND;
                         gl.viewport(0, 0, size.width as i32, size.height as i32);
@@ -346,13 +366,23 @@ impl Shell {
                         gl.clear(glow::COLOR_BUFFER_BIT);
                     }
                 }
-                painter.paint_and_update_textures([size.width, size.height], self.ui_scale, &self.ui, &mut textures);
+                if has_ui {
+                    painter.paint_and_update_textures(
+                        [size.width, size.height],
+                        self.ui_scale,
+                        &self.ui,
+                        &mut textures,
+                    );
+                }
                 if let Err(e) = surface.swap_buffers(context) {
                     log::warn!("swap failed: {e}");
                 }
             }
             #[cfg(windows)]
             Backend::D3d11(gpu) => {
+                if ui_rebuilt {
+                    gpu.upload(&self.ui, &textures);
+                }
                 let target = match gpu.back_buffer() {
                     Ok(t) => t,
                     Err(e) => return log::warn!("no back buffer: {e}"),
@@ -363,7 +393,7 @@ impl Shell {
                 } else {
                     gpu.clear(BACKGROUND);
                 }
-                gpu.paint([size.width, size.height], self.ui_scale, &self.ui, &textures);
+                gpu.paint([size.width, size.height], self.ui_scale);
                 gpu.present();
             }
         }
@@ -398,8 +428,9 @@ impl Shell {
                 Request::Quit => el.exit(),
             }
         }
-        self.ui_stale = true;
-        g.window.request_redraw();
+        if !el.exiting() {
+            self.request_redraw();
+        }
     }
 }
 
@@ -437,12 +468,16 @@ impl ApplicationHandler<UserEvent> for Shell {
         let Some(g) = &mut self.gfx else { return };
         match &event {
             WindowEvent::CloseRequested => return el.exit(),
-            WindowEvent::RedrawRequested => return self.redraw(),
+            WindowEvent::RedrawRequested => {
+                self.redraw_needed = false;
+                return self.redraw();
+            }
             WindowEvent::DroppedFile(path) => {
                 return self.drops.push(path.clone().into_os_string());
             }
             WindowEvent::Occluded(hidden) => self.hidden = *hidden,
             WindowEvent::Resized(size) => {
+                g.size = *size;
                 match &mut g.backend {
                     Backend::Gl { surface, context, .. } => {
                         if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
@@ -450,7 +485,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                         }
                     }
                     #[cfg(windows)]
-                    Backend::D3d11(gpu) => gpu.resize(size.width, size.height),
+                    Backend::D3d11(gpu) if size.width > 0 && size.height > 0 => gpu.resize(size.width, size.height),
+                    #[cfg(windows)]
+                    Backend::D3d11(_) => {}
                 }
                 self.update_window_info();
             }
@@ -475,8 +512,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
         let Some(g) = &mut self.gfx else { return };
         if g.egui.on_window_event(&g.window, &event).repaint {
-            self.ui_stale = true;
-            g.window.request_redraw();
+            self.request_redraw();
         }
     }
 
@@ -485,7 +521,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             UserEvent::MpvEvents => {
                 // Cleared first, so a wakeup while draining posts a new event.
                 self.events_pending.store(false, Ordering::Release);
-                if self.app.on_mpv_events() {
+                if self.app.on_mpv_events(&mut self.ui_stale) {
                     self.request_redraw();
                 }
             }
@@ -493,11 +529,14 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.frame_pending.store(false, Ordering::Release);
                 let Some(g) = &mut self.gfx else { return };
                 if g.render.frame_due() {
-                    if self.hidden || g.window.is_minimized() == Some(true) {
+                    let minimized = g.size.width == 0
+                        || g.size.height == 0
+                        || (!cfg!(windows) && g.window.is_minimized() == Some(true));
+                    if self.hidden || minimized {
                         // Nothing to show, but mpv's timing moves on.
                         g.skip_frame();
                     } else {
-                        g.window.request_redraw();
+                        self.schedule_redraw();
                     }
                 }
             }
@@ -525,15 +564,6 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
     }
 
-    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
-        if let StartCause::ResumeTimeReached { .. } = cause {
-            let now = Instant::now();
-            if self.app.tick(now) {
-                self.request_redraw();
-            }
-        }
-    }
-
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if !self.drops.is_empty() {
             let items = std::mem::take(&mut self.drops);
@@ -541,6 +571,9 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.request_redraw();
         }
         let now = Instant::now();
+        if self.app.tick(now) {
+            self.request_redraw();
+        }
         if self.repaint_at.is_some_and(|t| t <= now) {
             self.repaint_at = None;
             self.request_redraw();
@@ -548,8 +581,18 @@ impl ApplicationHandler<UserEvent> for Shell {
         if !self.app.requests.is_empty() {
             self.apply_requests(el);
         }
+        if std::mem::take(&mut self.redraw_needed) && !el.exiting() {
+            self.redraw();
+            if !self.app.requests.is_empty() {
+                self.apply_requests(el);
+            }
+        }
         let deadline = [self.repaint_at, self.app.next_deadline()].into_iter().flatten().min();
-        el.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        el.set_control_flow(if self.redraw_needed {
+            ControlFlow::Poll
+        } else {
+            deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+        });
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
@@ -598,7 +641,7 @@ fn window_icon() -> Option<Icon> {
 /// uncached memory, their reads of reference frames would crawl. Uncached reads are many times
 /// slower than cached ones, so timing one settles it (a wrong "no" only keeps mpv's default).
 fn mapped_buffers_cached(gl: &glow::Context) -> bool {
-    const SIZE: usize = 4 << 20;
+    const SIZE: usize = 512 << 10;
     let has = |ext: &str| gl.supported_extensions().contains(ext);
     let v = gl.version();
     if !(has("GL_ARB_buffer_storage") || has("GL_EXT_buffer_storage") || !v.is_embedded && (v.major, v.minor) >= (4, 4))

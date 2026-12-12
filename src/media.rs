@@ -87,7 +87,7 @@ fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if hidden {
             continue;
         }
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir())) {
             collect(&path, depth + 1, out);
         } else if is_media_file(&path) {
             out.push(path);
@@ -97,31 +97,29 @@ fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 
 /// Compares strings so that digit runs compare by value ("ep2" < "ep10") and letters without
 /// case; case and leading zeros only break ties.
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+pub fn natural_cmp(mut a: &str, mut b: &str) -> Ordering {
     let mut tie = Ordering::Equal;
     loop {
-        let (x, y) = match (a.peek().copied(), b.peek().copied()) {
+        let (x, y) = match (a.chars().next(), b.chars().next()) {
             (None, None) => return tie,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) => (x, y),
         };
         let ord = if x.is_ascii_digit() && y.is_ascii_digit() {
-            let take = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-                let mut s = String::new();
-                while let Some(c) = it.next_if(char::is_ascii_digit) {
-                    s.push(c);
-                }
-                s
-            };
+            fn take<'a>(s: &mut &'a str) -> &'a str {
+                let n = s.bytes().take_while(u8::is_ascii_digit).count();
+                let (head, rest) = s.split_at(n);
+                *s = rest;
+                head
+            }
             let (na, nb) = (take(&mut a), take(&mut b));
             let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
             tie = tie.then(na.len().cmp(&nb.len()));
             ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb))
         } else {
-            a.next();
-            b.next();
+            a = &a[x.len_utf8()..];
+            b = &b[y.len_utf8()..];
             tie = tie.then(x.cmp(&y));
             x.to_lowercase().cmp(y.to_lowercase())
         };

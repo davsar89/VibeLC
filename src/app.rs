@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::action::Action;
 use crate::media;
 use crate::mpv::{EndReason, Event};
-use crate::player::{ASPECTS, Player, REPLY_SNAPSHOT, REPLY_SUBTITLE, track_label};
+use crate::player::{ASPECTS, Player, REPLY_FRAME_STEP, REPLY_SNAPSHOT, REPLY_SUBTITLE, track_label};
 use crate::probe::{self, Prober};
 use crate::settings::{LoopMode, Resume, Settings, WindowGeometry};
 use crate::ui::View;
@@ -75,6 +75,8 @@ pub struct App {
     title: String,
     margins: [f64; 4],
     next_poll: Instant,
+    next_time_poll: Instant,
+    seek_visible: bool,
     played: bool,
     pub quit_at_end: bool,
     pub shuffled: bool,
@@ -84,6 +86,7 @@ pub struct App {
 
 impl App {
     pub fn new(player: Player, settings: Settings, settings_path: Option<PathBuf>, prober: Prober) -> App {
+        let now = Instant::now();
         App {
             player,
             settings,
@@ -100,7 +103,9 @@ impl App {
             fitted: None,
             title: String::new(),
             margins: [-1.0; 4],
-            next_poll: Instant::now(),
+            next_poll: now,
+            next_time_poll: now,
+            seek_visible: false,
             played: false,
             quit_at_end: false,
             shuffled: false,
@@ -121,18 +126,36 @@ impl App {
         self.view.osd = Some((text.into(), Instant::now()));
     }
 
-    /// Drains mpv's event queue. Returns whether anything visible changed.
-    pub fn on_mpv_events(&mut self) -> bool {
+    /// Drains mpv's event queue. Sets `ui_stale` if anything visible changed, and returns whether
+    /// an immediate redraw is needed (periodic time/stats replies wait for the next video frame).
+    pub fn on_mpv_events(&mut self, ui_stale: &mut bool) -> bool {
         let mut redraw = false;
         while let Some(event) = self.player.mpv.next_event(0.0) {
-            redraw |= match event {
+            let changed = match event {
                 Event::PropertyChange { name, value } => self.on_property(&name, value),
                 Event::GetPropertyReply { error, name, value } if error >= 0 => {
-                    self.player.state.apply(&name, value);
-                    self.view.shows_stats(&self.settings)
+                    let visible = if name == "time-pos" {
+                        self.on_time_pos(value)
+                    } else {
+                        self.player.state.apply(&name, value);
+                        self.view.shows_stats(&self.settings, self.win.fullscreen)
+                            || (name == "demuxer-cache-state"
+                                && self.player.state.network
+                                && self.view.seek_width_px > 0.0)
+                    };
+                    if visible {
+                        *ui_stale = true;
+                        !(self.player.state.is_playing() && self.player.state.has_video)
+                    } else {
+                        false
+                    }
                 }
                 Event::Reply { id, error } => self.on_reply(id, error),
                 Event::FileLoaded => self.on_file_loaded(),
+                Event::PlaybackRestart => {
+                    let _ = self.player.mpv.get_property_async("time-pos");
+                    false
+                }
                 Event::EndFile { reason, error } => self.on_end_file(reason, error),
                 Event::Log { prefix, level, text } => {
                     crate::logging::mpv_message(&prefix, &level, &text);
@@ -144,6 +167,10 @@ impl App {
                 }
                 _ => false,
             };
+            if changed {
+                *ui_stale = true;
+                redraw = true;
+            }
         }
         let s = &self.player.state;
         let awake = s.is_playing() && s.has_video;
@@ -151,6 +178,11 @@ impl App {
             self.awake_on = awake;
             let _ = self.awake.send(awake);
         }
+        redraw
+    }
+
+    fn sync_title(&mut self) {
+        let s = &self.player.state;
         let title = match (&s.title, s.idle) {
             (Some(t), false) => format!("{t} - VibeLC media player"),
             _ => "VibeLC media player".to_string(),
@@ -159,44 +191,66 @@ impl App {
             self.title = title.clone();
             self.requests.push(Request::Title(title));
         }
-        redraw
+    }
+
+    fn on_time_pos(&mut self, value: crate::mpv::Node) -> bool {
+        let s = &mut self.player.state;
+        let width = self.view.seek_width_px;
+        let mark =
+            |t: Option<f64>, d: Option<f64>| (t.map(|t| t as i64), t.zip(d).map(|(t, d)| (t / d * width) as i64));
+        let before = mark(s.time, s.duration);
+        s.apply("time-pos", value);
+        if let (Some(path), Some(t)) = (&s.path, s.time) {
+            match &mut self.resume_point {
+                Some((p, time, dur)) if p == path => (*time, *dur) = (t, s.duration),
+                slot => *slot = Some((path.clone(), t, s.duration)),
+            }
+        }
+        width > 0.0 && mark(s.time, s.duration) != before
+    }
+
+    fn probe_playlist(&mut self) {
+        if !self.settings.show_playlist {
+            return;
+        }
+        let idle = self.player.state.idle;
+        for entry in self.player.state.playlist.items() {
+            if let Some(f) = entry.str_of("filename")
+                && !(entry.bool_of("current") == Some(true) && !idle)
+                && !media::is_url(f)
+                && !self.probed.contains_key(f)
+            {
+                self.probed.insert(f.to_string(), probe::Info::default());
+                self.prober.probe(f.to_string());
+            }
+        }
     }
 
     fn on_property(&mut self, name: &str, value: crate::mpv::Node) -> bool {
         let s = &mut self.player.state;
-        if name == "time-pos" {
-            // Redraw only when the shown second or the seek bar's pixel changes; video frames
-            // redraw anyway.
-            let width = self.view.seek_width_px;
-            let mark =
-                |t: Option<f64>, d: Option<f64>| (t.map(|t| t as i64), t.zip(d).map(|(t, d)| (t / d * width) as i64));
-            let before = mark(s.time, s.duration);
-            s.apply(name, value);
-            if let (Some(path), Some(t)) = (&s.path, s.time) {
-                self.resume_point = Some((path.clone(), t, s.duration));
-            }
-            return mark(s.time, s.duration) != before;
-        }
         s.apply(name, value);
         match name {
+            "media-title" => self.sync_title(),
             "volume" => self.settings.volume = s.volume,
             "mute" => self.settings.muted = s.muted,
-            "idle-active" if s.idle && self.played && self.quit_at_end => self.requests.push(Request::Quit),
+            "pause" if s.paused => {
+                let _ = self.player.mpv.get_property_async("time-pos");
+            }
+            "pause" => self.next_time_poll = Instant::now(),
+            "idle-active" => {
+                if s.idle {
+                    s.time = None;
+                    if self.played && self.quit_at_end {
+                        self.requests.push(Request::Quit);
+                    }
+                }
+                self.sync_title();
+            }
             "video-params" if self.settings.resize_to_video && self.fitted != s.path && s.video_size().is_some() => {
                 self.fitted = s.path.clone();
                 self.fit_window(1.0);
             }
-            "playlist" => {
-                for entry in s.playlist.items() {
-                    if let Some(f) = entry.str_of("filename")
-                        && !media::is_url(f)
-                        && !self.probed.contains_key(f)
-                    {
-                        self.probed.insert(f.to_string(), probe::Info::default());
-                        self.prober.probe(f.to_string());
-                    }
-                }
-            }
+            "playlist" => self.probe_playlist(),
             _ => {}
         }
         true
@@ -210,6 +264,10 @@ impl App {
             (REPLY_SUBTITLE, Some(e)) => {
                 self.view.error = Some((format!("Can't load the subtitle file: {e}"), Instant::now()))
             }
+            (REPLY_FRAME_STEP, None) => {
+                let _ = self.player.mpv.get_property_async("time-pos");
+                return false;
+            }
             (_, Some(e)) => log::warn!("mpv: {e}"),
             _ => return false,
         }
@@ -219,6 +277,8 @@ impl App {
     fn on_file_loaded(&mut self) -> bool {
         self.played = true;
         self.view.resume = None;
+        self.next_time_poll = Instant::now();
+        let _ = self.player.mpv.get_property_async("time-pos");
         let Some(path) = self.player.state.path.clone() else {
             return true;
         };
@@ -254,21 +314,49 @@ impl App {
     }
 
     fn poll_deadline(&self) -> Option<Instant> {
-        let poll = self.view.shows_stats(&self.settings) || self.stats || self.player.state.network;
+        let poll = self.view.shows_stats(&self.settings, self.win.fullscreen)
+            || self.stats
+            || (self.player.state.network && self.view.seek_width_px > 0.0);
         (poll && !self.player.state.idle).then_some(self.next_poll)
     }
 
-    /// Time of the next timer (OSD expiry, controls hiding, statistics poll), if any.
+    fn time_poll_interval(&self) -> Duration {
+        let (s, width) = (&self.player.state, self.view.seek_width_px);
+        if width <= 0.0 {
+            return POLL_INTERVAL;
+        }
+        let secs = s.duration.map_or(1.0, |d| (d / width).min(1.0)) / s.speed.max(0.1);
+        Duration::from_secs_f64(secs.clamp(0.25, 1.0))
+    }
+
+    /// Time of the next timer (OSD expiry, controls hiding, time or statistics poll), if any.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.poll_deadline().into_iter().chain(self.view.next_deadline(self.win.fullscreen)).min()
+        let time = self.player.state.is_playing().then_some(self.next_time_poll);
+        [self.poll_deadline(), time, self.view.next_deadline(self.win.fullscreen)].into_iter().flatten().min()
     }
 
     /// Runs due timers. Returns whether one changed what is shown.
     pub fn tick(&mut self, now: Instant) -> bool {
+        if self.player.state.is_playing() && self.next_time_poll <= now {
+            self.next_time_poll = now + self.time_poll_interval();
+            let _ = self.player.mpv.get_property_async("time-pos");
+        }
         if self.poll_deadline().is_some_and(|d| d <= now) {
             self.next_poll = now + POLL_INTERVAL;
+            let s = &self.player.state;
+            let media_stats = self.view.dialogs.contains(&crate::action::Dialog::MediaInfo) && self.view.info_tab == 2;
+            let status = self.settings.show_status_bar && !self.win.fullscreen && !self.view.minimal;
             for name in crate::player::POLLED {
-                let _ = self.player.mpv.get_property_async(name);
+                let needed = match *name {
+                    _ if media_stats => true,
+                    "frame-drop-count" | "decoder-frame-drop-count" => status || self.stats,
+                    "estimated-vf-fps" => status,
+                    "demuxer-cache-state" => s.network && (status || self.view.seek_width_px > 0.0),
+                    _ => false,
+                };
+                if needed {
+                    let _ = self.player.mpv.get_property_async(name);
+                }
             }
             if self.stats {
                 let n = |name| self.player.state.polled(name).as_i64().unwrap_or(0);
@@ -286,6 +374,12 @@ impl App {
 
     /// Fits the picture between the menu bar, the controls and the playlist.
     pub fn sync_margins(&mut self) {
+        let seek_visible = self.view.seek_width_px > 0.0;
+        if seek_visible && !self.seek_visible && self.player.state.is_playing() {
+            self.next_time_poll = Instant::now() + self.time_poll_interval();
+            let _ = self.player.mpv.get_property_async("time-pos");
+        }
+        self.seek_visible = seek_visible;
         let (w, h) = self.win.size;
         let Some(r) = self.view.video_rect else {
             return;
@@ -435,7 +529,7 @@ impl App {
                     self.osd(format!("{} / {}", crate::format::time(Some(t)), crate::format::time(s.duration)));
                 }
             }
-            FrameStep => p.command(&["frame-step"]),
+            FrameStep => p.command_id(REPLY_FRAME_STEP, &["frame-step"]),
             AbLoop => {
                 p.command(&["ab-loop"]);
                 let text = match s.ab_loop {
@@ -514,7 +608,10 @@ impl App {
             Deinterlace => p.set("deinterlace", !s.deinterlace),
             Snapshot => p.command_id(REPLY_SNAPSHOT, &["screenshot"]),
             Show(dialog) => self.view.show(dialog, s),
-            Playlist => self.settings.show_playlist ^= true,
+            Playlist => {
+                self.settings.show_playlist ^= true;
+                self.probe_playlist();
+            }
             StatusBar => self.settings.show_status_bar ^= true,
             Minimal => {
                 self.view.minimal ^= true;

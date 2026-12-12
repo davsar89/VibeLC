@@ -169,6 +169,7 @@ pub enum Event {
     },
     StartFile,
     FileLoaded,
+    PlaybackRestart,
     EndFile {
         reason: EndReason,
         error: i32,
@@ -499,6 +500,7 @@ impl Mpv {
                 }
                 ffi::MPV_EVENT_START_FILE => Event::StartFile,
                 ffi::MPV_EVENT_FILE_LOADED => Event::FileLoaded,
+                ffi::MPV_EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
                 ffi::MPV_EVENT_END_FILE if !data.is_null() => {
                     let e = &*(data as *const ffi::mpv_event_end_file);
                     let reason = match e.reason {

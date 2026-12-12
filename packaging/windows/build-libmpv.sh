@@ -13,7 +13,7 @@ export PKG_CONFIG_LIBDIR="$P/lib/pkgconfig" PKG_CONFIG_PATH=
 jobs=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
 host=x86_64-w64-mingw32
 # -gcodeview: debugging information as PDB symbols (for profilers; it does not change the code).
-flags="-O2 -g -gcodeview"
+flags="-O3 -g -gcodeview"
 
 fetch() { # url name
     [ -d "$S/$2" ] && return
