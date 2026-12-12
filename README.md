@@ -29,11 +29,11 @@ It is built to stay light on old machines:
 
 From the [releases](https://github.com/davsar89/VibeLC/releases):
 
-- **Windows** (10 or 11, 64-bit): `vibelc-1.0.2-setup.exe` installs it, without administrator
+- **Windows** (10 or 11, 64-bit): `vibelc-1.0.3-setup.exe` installs it, without administrator
   rights, with an optional desktop shortcut and "Open with" entries, and updates an earlier
-  version in place. Or unzip `vibelc-1.0.2-windows-portable.zip` anywhere and run
+  version in place. Or unzip `vibelc-1.0.3-windows-portable.zip` anywhere and run
   `VibeLC\vibelc.exe`: a single file, with libmpv and FFmpeg inside.
-- **Linux** (Ubuntu 20.04 or newer, Debian 11 or newer): `sudo apt install ./vibelc_1.0.2_amd64.deb`.
+- **Linux** (Ubuntu 20.04 or newer, Debian 11 or newer): `sudo apt install ./vibelc_1.0.3_amd64.deb`.
   It adds VibeLC to the applications menu and to "Open With" for video and audio files, and
   installs the VA-API drivers for hardware decoding if they are missing. NVIDIA cards need the
   proprietary driver for NVDEC.
