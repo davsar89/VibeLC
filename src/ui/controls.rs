@@ -31,6 +31,10 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     });
     ui.add_space(2.0);
     ui.horizontal(|ui| {
+        // Narrower than this, the buttons and the full volume bar need tighter spacing to fit.
+        if ui.available_width() < 536.0 {
+            ui.spacing_mut().item_spacing.x = 2.0;
+        }
         let s = &app.player.state;
         let playing = !s.idle && !s.paused;
         let (glyph, tip) = if playing { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Play") };
@@ -149,7 +153,9 @@ fn seek_bar(ui: &mut Ui, app: &mut App) {
 
 fn volume_bar(ui: &mut Ui, app: &mut App) {
     const MAX: f64 = 125.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(110.0, 18.0), Sense::click_and_drag());
+    // What the other buttons leave, less the mute button that follows (28 points).
+    let width = (ui.available_width() - 28.0 - ui.spacing().item_spacing.x).clamp(20.0, 110.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 18.0), Sense::click_and_drag());
     let response = response.on_hover_text("Volume (mouse wheel, Up and Down keys)");
     if let Some(pointer) = response.interact_pointer_pos() {
         let v = (f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * MAX).round();

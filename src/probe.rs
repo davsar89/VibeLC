@@ -19,8 +19,6 @@ impl Prober {
     pub fn start(api: Arc<Api>, done: impl Fn(String, Info) + Send + 'static) -> Prober {
         let (tx, rx) = channel::<String>();
         let spawned = std::thread::Builder::new().name("probe".into()).spawn(move || {
-            // The core starts with the first request: most runs open one file and never need it.
-            let Ok(first) = rx.recv() else { return };
             // No outputs, tracks, scripts or large read-ahead: mpv reads headers and waits.
             let mut options = vec![
                 ("vo", "null"),
@@ -33,13 +31,23 @@ impl Prober {
                 ("demuxer-max-bytes", "2MiB"),
             ];
             options.extend(crate::player::UNUSED_SCRIPTS.map(|s| (s, "no")));
-            let mpv = match Mpv::new(api, &options) {
-                Ok(mpv) => mpv,
-                Err(e) => return log::warn!("duration probe unavailable: {e}"),
-            };
-            for location in std::iter::once(first).chain(rx) {
-                let info = probe(&mpv, &location);
-                done(location, info);
+            // A core lives only while there are requests: most runs open one file and have none.
+            while let Ok(mut location) = rx.recv() {
+                let mpv = match Mpv::new(api.clone(), &options) {
+                    Ok(mpv) => mpv,
+                    Err(e) => return log::warn!("duration probe unavailable: {e}"),
+                };
+                loop {
+                    let info = probe(&mpv, &location);
+                    let timed_out = info.is_none();
+                    done(location, info.unwrap_or_default());
+                    // The late events of a slow file would pass for the next one's: a new core then.
+                    if timed_out {
+                        break;
+                    }
+                    let Ok(next) = rx.recv_timeout(Duration::from_secs(1)) else { break };
+                    location = next;
+                }
             }
         });
         if let Err(e) = spawned {
@@ -63,13 +71,14 @@ fn wait_for(mpv: &Mpv, mut stop: impl FnMut(&Event) -> bool) -> Option<Event> {
     None
 }
 
-fn probe(mpv: &Mpv, location: &str) -> Info {
+/// `None` if mpv took too long; a file that can't be read has an empty [`Info`].
+fn probe(mpv: &Mpv, location: &str) -> Option<Info> {
     if mpv.command(&["loadfile", location]).is_err() {
-        return Info::default();
+        return Some(Info::default());
     }
     let ended = |e: &Event| matches!(e, Event::EndFile { .. });
-    if wait_for(mpv, |e| matches!(e, Event::FileLoaded) || ended(e)) != Some(Event::FileLoaded) {
-        return Info::default();
+    if wait_for(mpv, |e| matches!(e, Event::FileLoaded) || ended(e))? != Event::FileLoaded {
+        return Some(Info::default());
     }
     let info = Info {
         duration: mpv.get_property("duration").ok().and_then(|n| n.as_f64()),
@@ -77,9 +86,9 @@ fn probe(mpv: &Mpv, location: &str) -> Info {
     };
     // Wait for the stop to finish, so its end event isn't mistaken for the next file's.
     if mpv.command(&["stop"]).is_ok() {
-        wait_for(mpv, ended);
+        wait_for(mpv, ended)?;
     }
-    info
+    Some(info)
 }
 
 #[cfg(test)]

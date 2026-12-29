@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::action::Action;
 use crate::media;
 use crate::mpv::{EndReason, Event};
-use crate::player::{ASPECTS, Player, REPLY_FRAME_STEP, REPLY_SNAPSHOT, REPLY_SUBTITLE, track_label};
+use crate::player::{ASPECTS, Player, REPLY_FRAME_STEP, REPLY_LOAD, REPLY_SNAPSHOT, REPLY_SUBTITLE, track_label};
 use crate::probe::{self, Prober};
 use crate::settings::{LoopMode, Resume, Settings, WindowGeometry};
 use crate::ui::View;
@@ -42,14 +42,20 @@ pub enum Pick {
 /// Window facts the shell updates before each frame.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowInfo {
+    /// The other fields then keep their values from before.
+    pub minimized: bool,
     pub fullscreen: bool,
     pub maximized: bool,
     /// Inner size in physical pixels.
     pub size: (f64, f64),
+    /// Physical pixels per point of the interface: the display's scale times egui's zoom.
     pub scale: f64,
     pub monitor: Option<(f64, f64)>,
     pub geometry: Option<WindowGeometry>,
 }
+
+/// Smallest window, in points: the controls need this width.
+pub const MIN_SIZE: (f64, f64) = (420.0, 300.0);
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MARGINS: [&str; 4] =
@@ -133,25 +139,38 @@ impl App {
         while let Some(event) = self.player.mpv.next_event(0.0) {
             let changed = match event {
                 Event::PropertyChange { name, value } => self.on_property(&name, value),
+                Event::GetPropertyReply { error, name, value } if error >= 0 && name == "path" => {
+                    self.player.state.apply(&name, value);
+                    self.on_file_loaded()
+                }
                 Event::GetPropertyReply { error, name, value } if error >= 0 => {
                     let visible = if name == "time-pos" {
                         self.on_time_pos(value)
                     } else {
+                        let changed = *self.player.state.polled(&name) != value;
                         self.player.state.apply(&name, value);
-                        self.view.shows_stats(&self.settings, self.win.fullscreen)
-                            || (name == "demuxer-cache-state"
-                                && self.player.state.network
-                                && self.view.seek_width_px > 0.0)
+                        changed
+                            && (self.view.shows_stats(&self.settings, self.win.fullscreen)
+                                || (name == "demuxer-cache-state"
+                                    && self.player.state.network
+                                    && self.view.seek_width_px > 0.0))
                     };
                     if visible {
                         *ui_stale = true;
-                        !(self.player.state.is_playing() && self.player.state.has_video)
+                        !self.player.state.is_playing_video()
                     } else {
                         false
                     }
                 }
                 Event::Reply { id, error } => self.on_reply(id, error),
-                Event::FileLoaded => self.on_file_loaded(),
+                // mpv delivers events before property changes, so the state may still hold the
+                // previous file's path: ask for it.
+                Event::FileLoaded => {
+                    self.played = true;
+                    self.view.resume = None;
+                    let _ = self.player.mpv.get_property_async("path");
+                    true
+                }
                 Event::PlaybackRestart => {
                     let _ = self.player.mpv.get_property_async("time-pos");
                     false
@@ -172,8 +191,7 @@ impl App {
                 redraw = true;
             }
         }
-        let s = &self.player.state;
-        let awake = s.is_playing() && s.has_video;
+        let awake = self.player.state.is_playing_video();
         if awake != self.awake_on {
             self.awake_on = awake;
             let _ = self.awake.send(awake);
@@ -238,18 +256,12 @@ impl App {
             }
             "pause" => self.next_time_poll = Instant::now(),
             "idle-active" => {
-                if s.idle {
-                    s.time = None;
-                    if self.played && self.quit_at_end {
-                        self.requests.push(Request::Quit);
-                    }
+                if s.idle && self.played && self.quit_at_end {
+                    self.requests.push(Request::Quit);
                 }
                 self.sync_title();
             }
-            "video-params" if self.settings.resize_to_video && self.fitted != s.path && s.video_size().is_some() => {
-                self.fitted = s.path.clone();
-                self.fit_window(1.0);
-            }
+            "video-params" => self.fit_new_video(),
             "playlist" => self.probe_playlist(),
             _ => {}
         }
@@ -257,6 +269,9 @@ impl App {
     }
 
     fn on_reply(&mut self, id: u64, error: i32) -> bool {
+        if id == REPLY_LOAD {
+            self.player.on_loaded();
+        }
         let message = (error < 0).then(|| self.player.mpv.error_message(error));
         match (id, message) {
             (REPLY_SNAPSHOT, None) => self.osd("Snapshot saved"),
@@ -274,9 +289,8 @@ impl App {
         true
     }
 
+    /// The state holds the new file's path.
     fn on_file_loaded(&mut self) -> bool {
-        self.played = true;
-        self.view.resume = None;
         self.next_time_poll = Instant::now();
         let _ = self.player.mpv.get_property_async("time-pos");
         let Some(path) = self.player.state.path.clone() else {
@@ -295,6 +309,9 @@ impl App {
 
     fn on_end_file(&mut self, reason: EndReason, error: i32) -> bool {
         let started = self.resume_point.take();
+        self.player.state.time = None;
+        self.player.state.polled = Default::default();
+        self.view.seek_drag = None;
         if let Some((path, t, d)) = &started {
             // A file played to its end starts from the beginning next time.
             let t = if reason == EndReason::Eof { 0.0 } else { *t };
@@ -369,7 +386,11 @@ impl App {
                 );
             }
         }
-        self.view.next_deadline(self.win.fullscreen).is_some_and(|d| d <= now)
+        let expired = self.view.next_deadline(self.win.fullscreen).is_some_and(|d| d <= now);
+        if expired {
+            self.view.expire(now);
+        }
+        expired
     }
 
     /// Fits the picture between the menu bar, the controls and the playlist.
@@ -400,6 +421,15 @@ impl App {
         }
     }
 
+    /// Fits the window to a newly opened video, once. A minimized window waits until it is restored.
+    pub fn fit_new_video(&mut self) {
+        let s = &self.player.state;
+        if self.settings.resize_to_video && !self.win.minimized && self.fitted != s.path && s.video_size().is_some() {
+            self.fitted = s.path.clone();
+            self.fit_window(1.0);
+        }
+    }
+
     /// Resizes the window so the picture shows at `scale` times its size (shrunk to fit the screen).
     fn fit_window(&mut self, scale: f64) {
         let Some((vw, vh)) = self.player.state.video_size() else {
@@ -418,7 +448,9 @@ impl App {
             let fit = ((mw * 0.9 - chrome.0) / w).min((mh * 0.85 - chrome.1) / h).min(1.0);
             (w, h) = (w * fit, h * fit);
         }
-        self.requests.push(Request::Size((w + chrome.0).round(), (h + chrome.1).round()));
+        // winit on Windows doesn't hold sizes asked for by the program to the minimum.
+        let (w, h) = ((w + chrome.0).max(MIN_SIZE.0 * k), (h + chrome.1).max(MIN_SIZE.1 * k));
+        self.requests.push(Request::Size(w.round(), h.round()));
     }
 
     /// Opens dropped, picked, forwarded or pasted items: folders are expanded, playlist files
@@ -487,9 +519,8 @@ impl App {
 
     /// Saves what should survive a restart. Called once, when the window closes.
     pub fn shutdown(&mut self) {
-        let s = &self.player.state;
-        if let (Some(path), Some(t)) = (&s.path, s.time) {
-            self.settings.remember_position(path, t, s.duration);
+        if let Some((path, t, d)) = &self.resume_point {
+            self.settings.remember_position(path, *t, *d);
         }
         if let Some(g) = self.win.geometry {
             self.settings.window = Some(g);
@@ -574,6 +605,8 @@ impl App {
             Volume(step) => {
                 let v = ((s.volume / 5.0).round() * 5.0 + 5.0 * f64::from(step)).clamp(0.0, 125.0);
                 p.set("volume", v);
+                // Not only mpv's reply sets it, so that several steps in one frame add up.
+                self.player.state.volume = v;
                 self.osd(format!("Volume {v:.0}%"));
             }
             Mute => {
@@ -628,7 +661,7 @@ impl App {
             PlayIndex(i) => p.command(&["playlist-play-index", &i.to_string()]),
             RemoveIndex(i) => p.command(&["playlist-remove", &i.to_string()]),
             ClearPlaylist => {
-                p.command(&["stop"]);
+                self.player.clear();
                 self.shuffled = false;
             }
         }

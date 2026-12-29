@@ -1,7 +1,8 @@
 //! VibeLC's side of the mpv core. [`State`] is filled only from mpv's property notifications;
 //! mpv owns playback and the playlist, so nothing here mirrors them.
 
-use std::ffi::OsStr;
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 
 use crate::audio_filters::af_chain;
@@ -22,12 +23,10 @@ const OBSERVED: &[&str] = &[
     "chapter-list",
     "chapter",
     "playlist",
-    "playlist-pos",
     "hwdec-current",
     "video-params",
     "vo-configured",
     "seekable",
-    "paused-for-cache",
     "cache-buffering-state",
     "demuxer-via-network",
     "ab-loop-a",
@@ -49,8 +48,6 @@ const OBSERVED: &[&str] = &[
     "saturation",
     "gamma",
     "hue",
-    "loop-file",
-    "loop-playlist",
     "mpv-version",
 ];
 
@@ -83,11 +80,11 @@ pub struct State {
     pub chapters: Node,
     pub chapter: Option<i64>,
     pub playlist: Node,
-    pub playlist_pos: Option<usize>,
     pub hwdec: Option<String>,
     pub video_params: Node,
     pub has_video: bool,
     pub seekable: bool,
+    /// Percentage, while playback waits for a network stream.
     pub buffering: Option<i64>,
     pub network: bool,
     pub ab_loop: (Option<f64>, Option<f64>),
@@ -105,8 +102,6 @@ pub struct State {
     pub file_size: Option<i64>,
     /// brightness, contrast, saturation, gamma, hue (-100..100).
     pub picture: [i64; 5],
-    pub loop_file: bool,
-    pub loop_playlist: bool,
     pub mpv_version: String,
     /// Latest values of [`POLLED`], in that order.
     pub polled: [Node; POLLED.len()],
@@ -131,13 +126,12 @@ impl State {
             "chapter-list" => self.chapters = v,
             "chapter" => self.chapter = v.as_i64().filter(|c| *c >= 0),
             "playlist" => self.playlist = v,
-            "playlist-pos" => self.playlist_pos = v.as_i64().and_then(|p| usize::try_from(p).ok()),
             "hwdec-current" => self.hwdec = string(&v).filter(|h| h != "no"),
             "video-params" => self.video_params = v,
             "vo-configured" => self.has_video = v.as_bool().unwrap_or(false),
             "seekable" => self.seekable = v.as_bool().unwrap_or(false),
-            "paused-for-cache" if v.as_bool() != Some(true) => self.buffering = None,
-            "cache-buffering-state" => self.buffering = v.as_i64(),
+            // 100 is also the value when nothing waits.
+            "cache-buffering-state" => self.buffering = v.as_i64().filter(|p| *p < 100),
             "demuxer-via-network" => self.network = v.as_bool().unwrap_or(false),
             "ab-loop-a" => self.ab_loop.0 = v.as_f64(),
             "ab-loop-b" => self.ab_loop.1 = v.as_f64(),
@@ -153,9 +147,6 @@ impl State {
             "metadata" => self.metadata = v,
             "file-format" => self.file_format = string(&v),
             "file-size" => self.file_size = v.as_i64(),
-            // "no" is reported as false, "inf" as a string and a count as an integer.
-            "loop-file" => self.loop_file = !matches!(v, Node::Flag(false) | Node::None),
-            "loop-playlist" => self.loop_playlist = !matches!(v, Node::Flag(false) | Node::None),
             "mpv-version" => self.mpv_version = string(&v).unwrap_or_default(),
             _ => {
                 if let Some(i) = PICTURE.iter().position(|p| *p == name) {
@@ -191,6 +182,12 @@ impl State {
     pub fn is_playing(&self) -> bool {
         !self.idle && !self.paused && self.path.is_some()
     }
+
+    /// Whether new video frames keep coming: a still picture, such as an album cover, is one frame.
+    pub fn is_playing_video(&self) -> bool {
+        let moving = |t: &Node| t.bool_of("selected") == Some(true) && t.bool_of("image") != Some(true);
+        self.is_playing() && self.has_video && self.tracks_of("video").any(moving)
+    }
 }
 
 /// "English tone [eng]" or "Track 2 [nor]", for menus.
@@ -209,10 +206,18 @@ pub fn track_label(t: &Node) -> String {
 pub const REPLY_SNAPSHOT: u64 = 1;
 pub const REPLY_SUBTITLE: u64 = 2;
 pub const REPLY_FRAME_STEP: u64 = 3;
+pub const REPLY_LOAD: u64 = 4;
+
+/// Load commands sent at once: mpv holds 1000 unread replies and events, and refuses commands
+/// beyond that.
+const LOAD_BATCH: usize = 500;
 
 pub struct Player {
     pub mpv: Mpv,
     pub state: State,
+    /// Load commands still to send, and the number sent that mpv has not replied to.
+    queue: VecDeque<[OsString; 3]>,
+    loading: usize,
 }
 
 impl Player {
@@ -223,7 +228,8 @@ impl Player {
         for name in OBSERVED {
             mpv.observe(name)?;
         }
-        Ok(Player { mpv, state: State { volume: settings.volume, speed: 1.0, idle: true, ..Default::default() } })
+        let state = State { volume: settings.volume, speed: 1.0, idle: true, ..Default::default() };
+        Ok(Player { mpv, state, queue: VecDeque::new(), loading: 0 })
     }
 
     /// Queues a command; failures are logged, or reported through `Event::Reply` for `id` > 0.
@@ -245,13 +251,52 @@ impl Player {
 
     /// Loads media (files, folders already expanded, URLs or playlist files), replacing the
     /// playlist or appending to it.
-    pub fn load(&self, items: &[impl AsRef<OsStr>], append: bool) {
+    pub fn load(&mut self, items: &[impl AsRef<OsStr>], append: bool) {
+        if !append {
+            self.queue.clear();
+        }
         for (i, item) in items.iter().enumerate() {
             let item = item.as_ref();
-            let cmd = if crate::media::is_playlist_file(std::path::Path::new(item)) { "loadlist" } else { "loadfile" };
+            // An .m3u8 URL is most often an HLS stream, which only loadfile plays.
+            let url = item.to_str().is_some_and(crate::media::is_url);
+            let list = !url && crate::media::is_playlist_file(std::path::Path::new(item));
+            let cmd = if list { "loadlist" } else { "loadfile" };
             let mode = if append || i > 0 { "append-play" } else { "replace" };
-            self.command(&[OsStr::new(cmd), item, OsStr::new(mode)]);
+            self.queue.push_back([cmd.into(), item.into(), mode.into()]);
         }
+        self.load_batch();
+    }
+
+    /// Sends the next load commands once the previous ones are done. A playlist file ends its
+    /// batch: mpv reads it on another thread and would run the commands after it first.
+    fn load_batch(&mut self) {
+        if self.loading > 0 {
+            return;
+        }
+        while self.loading < LOAD_BATCH
+            && let Some(cmd) = self.queue.pop_front()
+        {
+            if let Err(e) = self.mpv.command_async(REPLY_LOAD, &cmd) {
+                log::warn!("mpv command {cmd:?}: {e}");
+                continue;
+            }
+            self.loading += 1;
+            if cmd[0] == "loadlist" {
+                break;
+            }
+        }
+    }
+
+    /// To be called for each reply to `REPLY_LOAD`.
+    pub fn on_loaded(&mut self) {
+        self.loading -= 1;
+        self.load_batch();
+    }
+
+    /// Stops and empties the playlist.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.command(&["stop"]);
     }
 
     pub fn play_pause(&self) {
@@ -339,7 +384,7 @@ fn core_options(s: &Settings, hwdec: &str) -> Vec<(&'static str, String)> {
         ("af", af_chain(&s.equalizer, s.stereo_mode, s.normalize_volume)),
         ("loop-file", (if s.loop_mode == LoopMode::One { "inf" } else { "no" }).to_string()),
         ("loop-playlist", (if s.loop_mode == LoopMode::All { "inf" } else { "no" }).to_string()),
-        ("screenshot-template", "%F-%wH.%wM.%wS".to_string()),
+        ("screenshot-template", "%F-%wH.%wM.%wS.%wT".to_string()),
         ("audio-client-name", "VibeLC".to_string()),
     ];
     if let Some(dir) = screenshots {
@@ -384,7 +429,8 @@ mod tests {
         for name in OBSERVED {
             mpv.observe(name).unwrap();
         }
-        Some(Player { mpv, state: State { idle: true, ..Default::default() } })
+        let state = State { idle: true, ..Default::default() };
+        Some(Player { mpv, state, queue: VecDeque::new(), loading: 0 })
     }
 
     /// Processes events until `done` holds for the state, failing after 10 s.
@@ -394,8 +440,11 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             match p.mpv.next_event(0.1) {
                 Some(Event::PropertyChange { name, value }) => p.state.apply(&name, value),
-                Some(Event::Reply { error, .. }) => {
-                    assert!(error >= 0, "{}", p.mpv.error_message(error))
+                Some(Event::Reply { id, error }) => {
+                    assert!(error >= 0, "{}", p.mpv.error_message(error));
+                    if id == REPLY_LOAD {
+                        p.on_loaded();
+                    }
                 }
                 _ => {}
             }
@@ -432,6 +481,53 @@ mod tests {
         wait(&mut p, "idle", |s| s.idle && s.playlist.items().len() == 2);
         p.play_pause();
         wait(&mut p, "playing again", |s| !s.idle && s.title.as_deref() == Some("Second fixture"));
+    }
+
+    #[test]
+    fn long_and_mixed_lists_load_completely_and_in_order() {
+        let Some(mut p) = headless() else { return };
+        // More than mpv's queue holds, with a playlist file in between.
+        let list = std::env::temp_dir().join(format!("vibelc-load-test-{}.m3u", std::process::id()));
+        std::fs::write(&list, "#EXTM3U\n/in-list-a.mkv\n/in-list-b.mkv\n").unwrap();
+        let mut items = vec![fixture("av.mkv"), list.to_string_lossy().into_owned()];
+        items.extend((0..1500).map(|i| format!("/{i}.mkv")));
+        p.load(&items, false);
+        wait(&mut p, "the whole playlist", |s| s.playlist.items().len() == 1503);
+        let name = |i: usize| p.state.playlist.items()[i].str_of("filename").unwrap_or_default();
+        assert!(name(0).ends_with("av.mkv") && name(1).ends_with("in-list-a.mkv"), "{} {}", name(0), name(1));
+        assert!(name(3).ends_with("0.mkv") && name(1502).ends_with("1499.mkv"), "{} {}", name(3), name(1502));
+        // A new list replaces what is still queued.
+        p.load(&items, false);
+        p.load(&[fixture("second.mp4")], false);
+        wait(&mut p, "the new list only", |s| {
+            s.title.as_deref() == Some("Second fixture") && s.playlist.items().len() == 1
+        });
+        std::fs::remove_file(&list).unwrap();
+    }
+
+    #[test]
+    fn buffering_shows_only_while_waiting() {
+        let mut s = State::default();
+        for (percent, shown) in [(100, None), (30, Some(30)), (100, None)] {
+            s.apply("cache-buffering-state", Node::Int(percent));
+            assert_eq!(s.buffering, shown);
+        }
+    }
+
+    #[test]
+    fn a_cover_is_not_moving_video() {
+        let track = |image| {
+            let flag = |k: &str, v| (k.to_string(), Node::Flag(v));
+            Node::Array(vec![Node::Map(vec![
+                ("type".into(), Node::String("video".into())),
+                flag("selected", true),
+                flag("image", image),
+            ])])
+        };
+        let mut s = State { path: Some("a.mp3".into()), has_video: true, tracks: track(true), ..Default::default() };
+        assert!(!s.is_playing_video());
+        s.tracks = track(false);
+        assert!(s.is_playing_video());
     }
 
     #[test]

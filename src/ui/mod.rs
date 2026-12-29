@@ -133,6 +133,15 @@ impl View {
         .min()
     }
 
+    /// Drops what has been shown for long enough. Not left to the next layout: a minimized window
+    /// has none, and a deadline that stays in the past would keep the event loop spinning.
+    pub fn expire(&mut self, now: Instant) {
+        self.osd.take_if(|o| now >= o.1 + OSD_TIME);
+        self.error.take_if(|e| now >= e.1 + ERROR_TIME);
+        self.resume.take_if(|r| now >= r.2 + RESUME_TIME);
+        self.activity.take_if(|t| now >= *t + CONTROLS_TIME);
+    }
+
     /// One volume step per mouse wheel notch; touchpads count 50 points as a notch.
     pub fn wheel_volume(&mut self, ui: &Ui, actions: &mut Vec<Action>) {
         self.scroll += ui.input(|i| {
@@ -261,10 +270,6 @@ pub fn frame(ui: &mut Ui, app: &mut App) {
 
     let now = Instant::now();
     let v = &mut app.view;
-    v.osd = v.osd.take().filter(|o| now < o.1 + OSD_TIME);
-    v.error = v.error.take().filter(|e| now < e.1 + ERROR_TIME);
-    v.resume = v.resume.take().filter(|r| now < r.2 + RESUME_TIME);
-    v.activity = v.activity.filter(|t| now < *t + CONTROLS_TIME);
     // The seek bar sets this again when it is drawn, so a hidden bar asks for no redraws.
     v.seek_width_px = 0.0;
     if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down()) {

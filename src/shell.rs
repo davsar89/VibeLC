@@ -25,7 +25,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHand
 use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::action::Action;
-use crate::app::{App, Pick, Request, WindowInfo};
+use crate::app::{App, MIN_SIZE, Pick, Request, WindowInfo};
 use crate::media::{MEDIA_EXTENSIONS, PLAYLIST_EXTENSIONS, SUBTITLE_EXTENSIONS};
 use crate::mpv::{NativeDisplay, RenderContext, Target};
 use crate::settings::WindowGeometry;
@@ -75,16 +75,11 @@ const BACKGROUND: [f32; 4] = [0.05, 0.05, 0.05, 1.0];
 
 impl Gfx {
     /// mpv's timing moves on without drawing (for a hidden window).
-    fn skip_frame(&mut self) {
-        let target = match &mut self.backend {
-            Backend::Gl { .. } => Some(Target::Gl { fbo: 0, w: 1, h: 1 }),
-            #[cfg(windows)]
-            Backend::D3d11(gpu) => gpu.back_buffer().ok().map(Target::D3d11),
-        };
-        if let Some(target) = target {
-            // SAFETY: the graphics context is usable on this thread (see `Gfx`).
-            unsafe { self.render.render(target, true) };
-        }
+    fn skip_frame(&self) {
+        // SAFETY: the graphics context is usable on this thread (see `Gfx`); mpv ignores the target.
+        unsafe { self.render.render(Target::Gl { fbo: 0, w: 1, h: 1 }, true) };
+        // Skipped or not, mpv waits for this (up to 200 ms) before its next frame.
+        self.render.report_swap();
     }
 }
 
@@ -167,17 +162,25 @@ impl Shell {
         }
     }
 
-    fn window_attributes(&self) -> WindowAttributes {
+    fn window_attributes(&self, el: &ActiveEventLoop) -> WindowAttributes {
         let mut attrs = Window::default_attributes()
             .with_title("VibeLC")
             .with_inner_size(LogicalSize::new(1024.0, 640.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 300.0))
+            .with_min_inner_size(LogicalSize::<f64>::from(MIN_SIZE))
             .with_window_icon(window_icon());
         if let Some(g) = self.app.settings.window {
             attrs = attrs
                 .with_inner_size(PhysicalSize::new(g.width.max(320), g.height.max(200)))
-                .with_position(PhysicalPosition::new(g.x, g.y))
                 .with_maximized(g.maximized);
+            // The monitor may be gone since: the middle of the title bar must be on one.
+            let reachable = el.available_monitors().any(|m| {
+                let (p, s) = (m.position(), m.size());
+                let (x, y) = (g.x + g.width as i32 / 2 - p.x, g.y + 16 - p.y);
+                (0..s.width as i32).contains(&x) && (0..s.height as i32).contains(&y)
+            });
+            if reachable {
+                attrs = attrs.with_position(PhysicalPosition::new(g.x, g.y));
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -203,7 +206,7 @@ impl Shell {
 
     #[cfg(windows)]
     fn create_d3d11(&self, el: &ActiveEventLoop) -> Result<Gfx, Box<dyn Error>> {
-        let window = el.create_window(self.window_attributes())?;
+        let window = el.create_window(self.window_attributes(el))?;
         let winit::raw_window_handle::RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
             return Err("not a Win32 window".into());
         };
@@ -240,7 +243,7 @@ impl Shell {
         let template = ConfigTemplateBuilder::new().with_transparency(false);
         let (window, config) = DisplayBuilder::new()
             .with_preference(preference)
-            .with_window_attributes(Some(self.window_attributes()))
+            .with_window_attributes(Some(self.window_attributes(el)))
             .build(el, template, |configs| {
                 // Opaque and without multisampling: mpv and egui both draw to the default framebuffer.
                 configs.min_by_key(|c| (c.alpha_size(), c.num_samples())).expect("no OpenGL configuration")
@@ -291,14 +294,20 @@ impl Shell {
     fn update_window_info(&mut self) {
         let Some(g) = &self.gfx else { return };
         let w = &g.window;
-        let (fullscreen, maximized) = (w.fullscreen().is_some(), w.is_maximized());
         let size = w.inner_size();
+        // Windows gives a minimized window no size and a place off every screen.
+        let was_minimized = std::mem::replace(&mut self.app.win.minimized, size.width == 0);
+        if self.app.win.minimized {
+            return;
+        }
+        let (fullscreen, maximized) = (w.fullscreen().is_some(), w.is_maximized());
         let previous = self.app.win.geometry;
         self.app.win = WindowInfo {
+            minimized: false,
             fullscreen,
             maximized,
             size: (f64::from(size.width), f64::from(size.height)),
-            scale: w.scale_factor(),
+            scale: f64::from(egui_winit::pixels_per_point(&self.egui, w)),
             monitor: w.current_monitor().map(|m| (f64::from(m.size().width), f64::from(m.size().height))),
             // The normal-size geometry is kept while maximized or fullscreen.
             geometry: match (fullscreen || maximized, w.outer_position()) {
@@ -308,6 +317,9 @@ impl Shell {
                 _ => previous.map(|g| WindowGeometry { maximized, ..g }),
             },
         };
+        if was_minimized {
+            self.app.fit_new_video();
+        }
     }
 
     fn schedule_redraw(&mut self) {
@@ -339,6 +351,8 @@ impl Shell {
             let app = &mut self.app;
             let output = self.egui.run_ui(input, |ui| crate::ui::frame(ui, app));
             g.egui.handle_platform_output(&g.window, output.platform_output);
+            // Ctrl+Plus and Ctrl+Minus zoom the interface without a window event.
+            self.app.win.scale = f64::from(output.pixels_per_point);
             self.app.sync_margins();
             crate::ui::maybe_load_cjk(&self.egui, &output.shapes, &mut self.cjk_loaded);
             self.ui = self.egui.tessellate(output.shapes, output.pixels_per_point);
@@ -491,6 +505,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
                 self.update_window_info();
             }
+            // When both change (maximized, minimized, restored), Windows reports the move first, with
+            // the old maximized state: wait for `Resized`.
+            WindowEvent::Moved(_) if g.window.inner_size() != g.size => {}
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => self.update_window_info(),
             WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
                 // egui has no media keys.
@@ -529,9 +546,10 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.frame_pending.store(false, Ordering::Release);
                 let Some(g) = &mut self.gfx else { return };
                 if g.render.frame_due() {
+                    // X11 answers `is_minimized` with a round trip; a window with the focus isn't.
                     let minimized = g.size.width == 0
                         || g.size.height == 0
-                        || (!cfg!(windows) && g.window.is_minimized() == Some(true));
+                        || (!cfg!(windows) && !g.window.has_focus() && g.window.is_minimized() == Some(true));
                     if self.hidden || minimized {
                         // Nothing to show, but mpv's timing moves on.
                         g.skip_frame();

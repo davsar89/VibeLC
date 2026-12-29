@@ -119,7 +119,7 @@ fn main() -> ExitCode {
     // and SIGTERM, so VibeLC would ignore them.
     // SAFETY: no other thread exists yet.
     unsafe { std::env::set_var("SDL_NO_SIGNAL_HANDLERS", "1") };
-    let cli = match parse_args() {
+    let mut cli = match parse_args() {
         Ok(Some(cli)) => cli,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
@@ -132,12 +132,15 @@ fn main() -> ExitCode {
 
     let settings_path = settings::config_dir().map(|d| d.join("settings.toml"));
     let settings = settings_path.as_deref().map(Settings::load).unwrap_or_default();
+    // Relative to this process's folder, not to the open window's.
+    cli.files = cli.files.iter().map(|f| media::normalize(f)).collect();
     let single = settings.single_instance && !cli.new_window;
     let other_window = single && instance::forward(&cli.files);
     if other_window && !cli.files.is_empty() {
         log::info!("handed {} item(s) to the open VibeLC window", cli.files.len());
         return ExitCode::SUCCESS;
     }
+    logging::open_file();
 
     let api = match mpv::Api::load() {
         Ok(api) => Arc::new(api),

@@ -51,19 +51,31 @@ impl log::Log for Logger {
 }
 
 pub fn init(verbose: bool) {
-    let file = crate::settings::config_dir().and_then(|dir| {
-        std::fs::create_dir_all(&dir).ok()?;
-        let _ = std::fs::rename(dir.join("vibelc.log"), dir.join("vibelc.old.log"));
-        std::fs::File::create(dir.join("vibelc.log")).ok()
-    });
     let logger = LOGGER.get_or_init(|| Logger {
         start: Instant::now(),
-        file: Mutex::new(file),
+        file: Mutex::new(None),
         lines: Mutex::new(VecDeque::new()),
     });
     if log::set_logger(logger).is_ok() {
         log::set_max_level(if verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info });
     }
+}
+
+/// Starts the log file, with the lines logged so far. Not part of `init`: a run that only hands
+/// its files to an open window must leave that window's log alone.
+pub fn open_file() {
+    let file = crate::settings::config_dir().and_then(|dir| {
+        std::fs::create_dir_all(&dir).ok()?;
+        let _ = std::fs::rename(dir.join("vibelc.log"), dir.join("vibelc.old.log"));
+        std::fs::File::create(dir.join("vibelc.log")).ok()
+    });
+    let (Some(mut file), Some(logger)) = (file, LOGGER.get()) else { return };
+    with_lines(|lines| {
+        for l in lines {
+            let _ = writeln!(file, "[ start-up] {:5} {}", l.level, l.text);
+        }
+    });
+    *logger.file.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
 }
 
 /// Runs `f` on the buffered lines, oldest first.

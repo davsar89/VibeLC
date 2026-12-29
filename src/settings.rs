@@ -175,12 +175,13 @@ impl Settings {
         })
     }
 
-    /// Writes a temporary file and renames it, so a crash never leaves a half-written file.
+    /// Writes a temporary file (one per process: two windows may save at once) and renames it, so
+    /// a crash never leaves a half-written file.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&tmp, toml::to_string(self).map_err(std::io::Error::other)?)?;
         std::fs::rename(&tmp, path)
     }

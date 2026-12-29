@@ -198,6 +198,20 @@ the Intel driver's threads 2.0%, `ao/wasapi` 0.7%, `demux` 0.4%.
 So mpv stays unpatched: no hotspot that a small change, offered upstream, would remove. Fewer
 cross-thread wake-ups per frame would mean redesigning how the render API hands frames over.
 
+### 1.0.4: minimized and paused
+
+Same sources and compiler options before and after, on a desktop with a 2560×1440 screen and an
+NVIDIA card, 1080p30 H.264. CPU is in percent of one core.
+
+| | 1.0.3 | 1.0.4 |
+|---|---|---|
+| Minimized while the resume prompt was open | 103% | 3–8% |
+| Frames mpv dropped in about 11 s minimized | 228 | 1–6 |
+| Redraws per second, paused with the status bar | 1 | 0 |
+| Fullscreen playback, four runs each | 6.1–6.9% | 3.4–6.8% |
+
+Fullscreen playback and start-up did not change within the noise: other programs were running.
+
 ### Earlier output paths
 
 Before Direct3D 11, VibeLC drew with OpenGL. With the driver's OpenGL (WGL) this Intel card has
