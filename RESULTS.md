@@ -200,7 +200,7 @@ cross-thread wake-ups per frame would mean redesigning how the render API hands 
 
 ### 1.0.4: minimized and paused
 
-Same sources and compiler options before and after, on a desktop with a 2560×1440 screen and an
+Both built with the same compiler, options and libmpv, on a desktop with a 2560×1440 screen and an
 NVIDIA card, 1080p30 H.264. CPU is in percent of one core.
 
 | | 1.0.3 | 1.0.4 |
